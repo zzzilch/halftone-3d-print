@@ -1,0 +1,6 @@
+*.jpg
+*.JPG
+*.scad
+*.svg
+*.stl
+venv/

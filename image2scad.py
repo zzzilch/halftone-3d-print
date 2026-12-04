@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-
+import os
 import sys
 from PIL import Image
 
@@ -98,9 +98,9 @@ def image_to_scad(
     tile_size=30
 
     tile_x = 0
-    tile_y = 0
 
     while tile_x * tile_size < out_width:
+        tile_y = 0
         while tile_y * tile_size < out_height:
             scad_lines = []
             scad_lines.append("module pixel_halftone_model() {")
@@ -108,35 +108,47 @@ def image_to_scad(
             # --- 3a) Create the base ---
             scad_lines.append(f"""
             // Base
-            cube([{out_width * pixel_size}, {out_height * pixel_size}, {base_thickness}]);
+            cube([{tile_size * pixel_size}, {tile_size * pixel_size}, {base_thickness}]);
             """)
 
 
             # --- 3b) Create columns for each pixel ---
-            for y in range(out_height):
-                for x in range(out_width):
-                    gray_val = img.getpixel((x,  y))  # 0=black, 255=white
+            y=0
+            while y < tile_size and  tile_y*tile_size + y < out_height :
+                x=0
+                while x < tile_size and  tile_x*tile_size + x < out_width :
+                    gray_val = img.getpixel((tile_x*tile_size+ x, tile_y*tile_size + y))  # 0=black, 255=white
         #            darkness = (255 - gray_val) / 255.0  # 0=white..1=black
                     darkness = (255 + nullZone  - gray_val) / (255.0 + 2*nullZone)    # 0.0 (white) to 1.0 (black)
 
-                    if darkness > 0:
+                    if darkness > minDarkness:
                         col_height = darkness * max_column_height
                         pos_x = (x * pixel_size) + (pixel_size - col_height)/2
                         # optional: flip y so top-left remains top-left in the final geometry
-                        pos_y = ((out_height - 1 - y) * pixel_size) + (pixel_size - col_height)/2
+                        pos_y = ((tile_size - 1 - y) * pixel_size) + (pixel_size - col_height)/2
                         pos_z = base_thickness
 
                         scad_lines.append(f"""
             translate([{pos_x}, {pos_y}, {pos_z}])
                 cube([{col_height}, {col_height}, {col_height}]);
                         """)
+                    x+=1
+                y+=1
 
             scad_lines.append("} // end module")
             scad_lines.append("pixel_halftone_model();")
 
+
+            file_name_base = f"output_{tile_x}_{tile_y}"
+
             # --- 4) Write SCAD ---
-            with open(output_path, "w") as f:
+            with open(f"{file_name_base}.scad", "w") as f:
                 f.write("\n".join(scad_lines))
+            
+            os.system(f"openscad -o output{file_name_base}.stl {file_name_base}.scad")
+            tile_y+=1
+        tile_x+=1
+        
 
 def main():
     # Quick usage: python image2scad.py input.jpg output.scad

@@ -4,3 +4,7 @@
 *.svg
 *.stl
 venv/
+__pycache__/
+*.py[cod]
+.venv/
+outputs/

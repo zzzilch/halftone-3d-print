@@ -1,185 +1,132 @@
 #!/usr/bin/env python3
-import os
+"""Convert a photograph into square-halftone OpenSCAD tiles and STL meshes."""
+
+import argparse
+import math
+from pathlib import Path
+import shutil
+import subprocess
 import sys
+
 from PIL import Image
 
-def image_to_scad(
-    input_path,
-    output_path,
-    out_width,
-    out_height,
-    pixel_size,
-    base_thickness,
-    max_column_height
-):
+
+TILE_SIZE = 30
+NULL_ZONE = 5
+MIN_DARKNESS = 0.15
+
+
+def darkness(gray):
+    """Preserve the original tone curve and small gap between black pixels."""
+    return (255 + NULL_ZONE - gray) / (255 + 2 * NULL_ZONE)
+
+
+def image_to_scad(input_path, output_path, out_width=120, out_height=95,
+                  pixel_size=7.0, base_thickness=0.6, max_column_height=None):
+    """Write previews and rendered tiles into a NEW output directory.
+
+    Dimensions are millimetres. Footprints depend on pixel_size; heights depend
+    on max_column_height (default: pixel_size, producing the original cubes).
+    Edge tiles retain a full 30-by-30-cell base. Return the created STL paths.
+    On failure, partial outputs remain for inspection; the caller must select
+    a new output directory for a retry. Existing directories are never reused.
     """
-    1) Loads image from input_path
-    2) Converts to grayscale (L mode)
-    3) Resizes to (out_width x out_height)
-    4) Generates a .scad file at output_path
-       which contains a thin base plus columns
-       for each pixel. The darker the pixel,
-       the taller the column.
+    for name, value in (("out_width", out_width), ("out_height", out_height)):
+        if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
+            raise ValueError(f"{name} must be a positive integer")
+    if max_column_height is None:
+        max_column_height = pixel_size
+    for name, value in (("pixel_size", pixel_size),
+                        ("base_thickness", base_thickness),
+                        ("max_column_height", max_column_height)):
+        if not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{name} must be finite and greater than zero")
 
-    - out_width, out_height: the resolution in pixels to downsample to
-    - pixel_size: how many mm each 'pixel' is in X and Y
-    - base_thickness: thickness of the base in mm
-    - max_column_height: height for the darkest pixel (0..255 => 0..max_column_height)
-    """
+    output_dir = Path(output_path).resolve()
+    if output_dir.exists():
+        raise FileExistsError(f"Output directory already exists: {output_dir}. Choose a new directory.")
+    openscad = shutil.which("openscad")
+    if openscad is None:
+        raise RuntimeError("OpenSCAD was not found on PATH. Install OpenSCAD before running this command.")
+    with Image.open(input_path) as source:
+        grayscale = source.convert("L")
+    img = grayscale.resize((out_width, out_height), Image.Resampling.BICUBIC)
+    output_dir.mkdir(parents=True, exist_ok=False)
+    grayscale.save(output_dir / "grayscale.jpg")
+    img.save(output_dir / "sampled.png")
 
-    # --- 1) Load and convert image ---
-    img = Image.open(input_path).convert("L")  # L = grayscale
-    img.save("GrayScale.jpg")
-    # --- 2) Resize ---
-    img = img.resize((out_width, out_height))
+    tones = [[darkness(img.getpixel((x, y))) for x in range(out_width)]
+             for y in range(out_height)]
+    svg = [f"<svg xmlns='http://www.w3.org/2000/svg' "
+           f"width='{out_width * pixel_size}' height='{out_height * pixel_size}' "
+           f"viewBox='0 0 {out_width * pixel_size} {out_height * pixel_size}'>"]
+    for y, row in enumerate(tones):
+        for x, tone in enumerate(row):
+            if tone > MIN_DARKNESS:
+                side = tone * pixel_size
+                offset = (pixel_size - side) / 2
+                svg.append(f"<rect x='{x * pixel_size + offset:.2f}' "
+                           f"y='{y * pixel_size + offset:.2f}' "
+                           f"width='{side:.2f}' height='{side:.2f}' fill='black' />")
+    svg.append("</svg>")
+    (output_dir / "halftone.svg").write_text("\n".join(svg), encoding="utf-8")
 
-    img.save("output.jpg")
-
-    # --- Prepare SVG file ---
-    # Overall SVG can be scaled up so squares are visible.
-    svg_width  = out_width  * pixel_size
-    svg_height = out_height * pixel_size
-
-    svg_header = (
-        f"<svg width='{svg_width}' height='{svg_height}' "
-        f"viewBox='0 0 {svg_width} {svg_height}' "
-        f"xmlns='http://www.w3.org/2000/svg'>\n"
-    )
-
-    nullZone = 5
-    minDarkness = 0.15
-
-    # --- Step 3 & 4: Convert each pixel to a square (halftone) ---
-    # Typically, blacker pixel => bigger shape. 
-    # We’ll set shape size ~ (255 - pixel_value), so black (0) => large shape.
-    squares = []
-    for y in range(out_height):
-        for x in range(out_width):
-            gray_val = img.getpixel((x, y))        # 0 (black) to 255 (white)
-#            darkness = (255 - gray_val) / 255.0    # 0.0 (white) to 1.0 (black)
-            darkness = (255 + nullZone  - gray_val) / (255.0 + 2*nullZone)    # 0.0 (white) to 1.0 (black)
-            
-            if darkness > minDarkness:
-                # Scale the darkness to the maximum possible square
-                # You can define a min_size if you don't want pure white to vanish.
-                side = darkness * pixel_size
-
-                # If side=0, you could skip writing a rect to keep the file smaller
-                if side > 0:
-                    # Position the square so that it’s centered in the grid cell
-                    # The top-left of the cell is (x*pixel_size, y*pixel_size).
-                    offset = (pixel_size - side) / 2.0
-                    rect_x = x * pixel_size + offset
-                    rect_y = y * pixel_size + offset
-
-                    rect_element = (
-                        f"<rect x='{rect_x:.2f}' y='{rect_y:.2f}' "
-                        f"width='{side:.2f}' height='{side:.2f}' fill='black' />"
-                    )
-                    squares.append(rect_element)
-
-    svg_footer = "</svg>\n"
-
-
-    # --- Step 5: Write out the SVG ---
-    with open("output.svg", "w") as f:
-        f.write(svg_header)
-        for rect in squares:
-            f.write(rect + "\n")
-        f.write(svg_footer)
-
-
-
-#    return
+    stl_paths = []
+    for tile_x in range((out_width + TILE_SIZE - 1) // TILE_SIZE):
+        for tile_y in range((out_height + TILE_SIZE - 1) // TILE_SIZE):
+            lines = ["module pixel_halftone_model() {",
+                     f"cube([{TILE_SIZE * pixel_size}, {TILE_SIZE * pixel_size}, {base_thickness}]);"]
+            for y in range(min(TILE_SIZE, out_height - tile_y * TILE_SIZE)):
+                for x in range(min(TILE_SIZE, out_width - tile_x * TILE_SIZE)):
+                    tone = tones[tile_y * TILE_SIZE + y][tile_x * TILE_SIZE + x]
+                    if tone <= MIN_DARKNESS:
+                        continue
+                    side = tone * pixel_size
+                    height = tone * max_column_height
+                    offset = (pixel_size - side) / 2
+                    pos_x = x * pixel_size + offset
+                    pos_y = (TILE_SIZE - 1 - y) * pixel_size + offset
+                    lines.append(f"translate([{pos_x}, {pos_y}, {base_thickness}]) "
+                                 f"cube([{side}, {side}, {height}]);")
+            lines.extend(["}", "pixel_halftone_model();"])
+            stem = f"tile_{tile_x}_{tile_y}"
+            scad_path = output_dir / f"{stem}.scad"
+            stl_path = output_dir / f"{stem}.stl"
+            scad_path.write_text("\n".join(lines), encoding="utf-8")
+            try:
+                subprocess.run([openscad, "-o", str(stl_path), str(scad_path)],
+                               check=True, capture_output=True, text=True)
+            except subprocess.CalledProcessError as exc:
+                detail = (exc.stderr or exc.stdout or "No renderer diagnostic").strip()
+                raise RuntimeError(f"OpenSCAD failed for {stem} (exit {exc.returncode}): {detail}") from exc
+            except OSError as exc:
+                raise RuntimeError(f"Could not run OpenSCAD for {stem}: {exc}") from exc
+            if not stl_path.is_file() or stl_path.stat().st_size == 0:
+                raise RuntimeError(f"OpenSCAD produced no nonempty STL for {stem}")
+            stl_paths.append(stl_path)
+    return stl_paths
 
 
-    # We'll store lines of OpenSCAD code in a list
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input_image", type=Path)
+    parser.add_argument("output_dir", type=Path, help="new directory for this run; must not already exist")
+    parser.add_argument("--width", type=int, default=120, help="sample width in pixels (default: 120)")
+    parser.add_argument("--height", type=int, default=95, help="sample height in pixels (default: 95)")
+    parser.add_argument("--pixel-size", type=float, default=7.0, help="cell spacing in mm (default: 7)")
+    parser.add_argument("--base-thickness", type=float, default=0.6, help="base thickness in mm (default: 0.6)")
+    parser.add_argument("--max-column-height", type=float, help="height scale in mm (default: pixel size)")
+    args = parser.parse_args(argv)
+    try:
+        paths = image_to_scad(args.input_image, args.output_dir, args.width, args.height,
+                              args.pixel_size, args.base_thickness, args.max_column_height)
+    except (OSError, RuntimeError, ValueError) as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
+    print(f"Created {len(paths)} STL tiles and their SCAD sources in {args.output_dir.resolve()}")
+    print("Previews: grayscale.jpg, sampled.png, halftone.svg")
+    return 0
 
-    tile_size=30
-
-    tile_x = 0
-
-    while tile_x * tile_size < out_width:
-        tile_y = 0
-        while tile_y * tile_size < out_height:
-            scad_lines = []
-            scad_lines.append("module pixel_halftone_model() {")
-
-            # --- 3a) Create the base ---
-            scad_lines.append(f"""
-            // Base
-            cube([{tile_size * pixel_size}, {tile_size * pixel_size}, {base_thickness}]);
-            """)
-
-
-            # --- 3b) Create columns for each pixel ---
-            y=0
-            while y < tile_size and  tile_y*tile_size + y < out_height :
-                x=0
-                while x < tile_size and  tile_x*tile_size + x < out_width :
-                    gray_val = img.getpixel((tile_x*tile_size+ x, tile_y*tile_size + y))  # 0=black, 255=white
-        #            darkness = (255 - gray_val) / 255.0  # 0=white..1=black
-                    darkness = (255 + nullZone  - gray_val) / (255.0 + 2*nullZone)    # 0.0 (white) to 1.0 (black)
-
-                    if darkness > minDarkness:
-                        col_height = darkness * max_column_height
-                        pos_x = (x * pixel_size) + (pixel_size - col_height)/2
-                        # optional: flip y so top-left remains top-left in the final geometry
-                        pos_y = ((tile_size - 1 - y) * pixel_size) + (pixel_size - col_height)/2
-                        pos_z = base_thickness
-
-                        scad_lines.append(f"""
-            translate([{pos_x}, {pos_y}, {pos_z}])
-                cube([{col_height}, {col_height}, {col_height}]);
-                        """)
-                    x+=1
-                y+=1
-
-            scad_lines.append("} // end module")
-            scad_lines.append("pixel_halftone_model();")
-
-
-            file_name_base = f"output_{tile_x}_{tile_y}"
-
-            # --- 4) Write SCAD ---
-            with open(f"{file_name_base}.scad", "w") as f:
-                f.write("\n".join(scad_lines))
-            
-            os.system(f"openscad -o output{file_name_base}.stl {file_name_base}.scad")
-            tile_y+=1
-        tile_x+=1
-        
-
-def main():
-    # Quick usage: python image2scad.py input.jpg output.scad
-    if len(sys.argv) < 3:
-        print("Usage: python image2scad.py <input_image> <output_scad>")
-        sys.exit(1)
-
-    input_path = sys.argv[1]
-    output_path = sys.argv[2]
-
-    # Example params - you can adjust or parse from command-line
-    out_width = 120
-    out_height = 95
-    pixel_size = 7.0
-    base_thickness = 0.6
-    max_column_height = pixel_size
-
-
-
-    image_to_scad(
-        input_path=input_path,
-        output_path=output_path,
-        out_width=out_width,
-        out_height=out_height,
-        pixel_size=pixel_size,
-        base_thickness=base_thickness,
-        max_column_height=max_column_height
-    )
-
-    print(f"SCAD file written to {output_path}.")
-    print(f"Next step: openscad -o output.stl {output_path}")
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
